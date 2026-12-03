@@ -1,0 +1,13 @@
+feature,status,total_missing,max_cell_missing_pct,min_cell_std,min_abs_cell_rho,pooled_rho,sign_consistent_all_4_cells,note
+t_charge_to_4p2v_s,keep,3,0.6,494.949,0.8902,0.9391,True,Stable and monotonic across all 4 cells
+t_charge_temp_peak_s,keep,3,0.6,462.8868,0.9045,0.9536,True,Stable and monotonic across all 4 cells
+t_charge_temp_peak_raw_s,drop_flagged,3,0.6,937.4645,0.2149,0.3742,True,Corrupted by residual discharge heat at t=0 (102/132 cycles on B0018); replaced by post-cooldown peak
+t_discharge_to_2p5v_s,drop_flagged,163,97.02,25.1097,0.9993,0.999,False,97.0% missing on B0005 (nominal cutoff 2.7 V); replaced by t_discharge_to_2p8v_s
+t_discharge_to_2p8v_s,keep,0,0.0,280.3657,0.9992,0.9992,True,Stable and monotonic across all 4 cells
+t_discharge_temp_peak_s,keep,0,0.0,270.7734,0.9986,0.9974,True,Stable and monotonic across all 4 cells
+v_discharge_mean_v,keep,0,0.0,0.0305,0.9699,0.9265,True,Stable and monotonic across all 4 cells
+v_discharge_min_v,drop_flagged,0,0.0,0.0493,0.1303,-0.2452,False,Controlled by testbed cutoff voltage (2.2-2.7 V); flips Spearman sign across cells
+discharge_duration_s,keep,0,0.0,276.1779,0.9991,0.9973,True,Stable and monotonic across all 4 cells
+ic_peak_height_ah_per_v,keep,0,0.0,0.8421,0.9871,0.9865,True,Stable and monotonic across all 4 cells
+ic_peak_voltage_v,keep,0,0.0,0.0207,0.965,0.8949,True,Stable and monotonic across all 4 cells
+ic_area_ah,keep,0,0.0,0.164,0.9989,0.9935,True,Stable and monotonic across all 4 cells

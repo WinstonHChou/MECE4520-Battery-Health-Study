@@ -1,0 +1,5 @@
+cell_id,raw_total_cycles,dropped_impedance,auxiliary_charge_total,flagged_anomalous_charge,flagged_consecutive_charge,raw_discharge_cycles,dropped_invalid_or_dup_discharge,duplicate_timestamps,total_non_modeling_removed,kept_valid_discharge_cycles,discharge_missing_preceding_charge
+B0005,616,278,170,2,2,168,0,0,448,168,1
+B0006,616,278,170,2,2,168,0,0,448,168,1
+B0007,616,278,170,2,2,168,0,0,448,168,1
+B0018,319,53,134,2,2,132,0,0,187,132,0
