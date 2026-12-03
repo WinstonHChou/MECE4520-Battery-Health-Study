@@ -1,0 +1,5 @@
+group,n_cells,n_train,n_primary_test,n_secondary_test,cl_min,cl_q25,cl_median,cl_mean,cl_q75,cl_max,n_cells_cl_lt_100,n_cells_cl_lt_150,n_summary_nan,n_cells_with_early_glitch
+Batch 1,41,20,21,0,534,702.0,842.0,921.3,966.0,2237,0,0,0,15
+Batch 2,43,21,22,0,148,461.0,481.0,473.2,499.0,713,0,1,0,0
+Batch 3,40,0,0,40,541,827.2,964.5,1032.0,1122.8,1935,0,0,0,0
+All (124 cells),124,41,43,40,148,498.8,736.5,801.6,946.5,2237,0,1,0,15

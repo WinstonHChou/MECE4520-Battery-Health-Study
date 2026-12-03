@@ -1,49 +1,50 @@
-"""Unit tests for Stage 1: data loading, cleaning, SOH, and RUL definitions."""
+"""Unit tests for Stage 1: MATR lazy extraction, batch fixes, caching, and split counts."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from src.config import CELL_IDS, EOL_THRESHOLD_AH, RATED_CAPACITY_AH, RESULTS_DIR
+from src.config import DATA_PROCESSED_DIR, EXTRACT_CYCLES, FIGURES_DIR, RESULTS_DIR
 
 
-def test_stage1_outputs_exist() -> None:
-    for fname in [
-        "all_cycles_raw.csv",
-        "discharge_cycles_clean.csv",
-        "stage1_cleaning_log.csv",
-        "stage1_eol_summary.csv",
-    ]:
-        assert (RESULTS_DIR / fname).exists(), f"Missing {fname}"
+def test_stage1_cache_and_outputs_exist() -> None:
+    assert (DATA_PROCESSED_DIR / "cells_meta.parquet").exists()
+    assert (DATA_PROCESSED_DIR / "summary_cycles.parquet").exists()
+    assert (DATA_PROCESSED_DIR / "qdlin_tdlin.npz").exists()
+    assert (RESULTS_DIR / "stage1_batch_summary.csv").exists()
+    assert (RESULTS_DIR / "stage1_anomaly_log.csv").exists()
+    assert (FIGURES_DIR / "01_capacity_fade_sample.png").exists()
+    assert (FIGURES_DIR / "01_cycle_life_histogram.png").exists()
 
 
-def test_discharge_cycle_counts_and_validity() -> None:
-    clean = pd.read_csv(RESULTS_DIR / "discharge_cycles_clean.csv")
-    expected_counts = {"B0005": 168, "B0006": 168, "B0007": 168, "B0018": 132}
-    assert set(clean["cell_id"].unique()) == set(CELL_IDS)
-    for cid, count in expected_counts.items():
-        sub = clean[clean["cell_id"] == cid]
-        assert len(sub) == count
-        assert (sub["capacity_ah"] > 0).all()
-        assert sub["capacity_ah"].notna().all()
-        assert np.allclose(sub["soh"], sub["capacity_ah"] / RATED_CAPACITY_AH)
+def test_124_cells_and_severson_splits() -> None:
+    meta = pd.read_parquet(DATA_PROCESSED_DIR / "cells_meta.parquet")
+    assert len(meta) == 124
+    assert meta["cell_id"].nunique() == 124
+    assert meta["batch_id"].value_counts().to_dict() == {1: 41, 2: 43, 3: 40}
+    assert meta["severson_split"].value_counts().to_dict() == {
+        "train": 41,
+        "primary_test": 43,
+        "secondary_test": 40,
+    }
+    # Check merged Batch 1 -> Batch 2 cycle lives match published totals
+    merged = meta.set_index("cell_id")
+    assert int(merged.loc["b1c0", "cycle_life"]) == 1852
+    assert int(merged.loc["b1c1", "cycle_life"]) == 2160
+    assert int(merged.loc["b1c2", "cycle_life"]) == 2237
+    assert int(merged.loc["b1c3", "cycle_life"]) == 1434
+    assert int(merged.loc["b1c4", "cycle_life"]) == 1709
+    assert int(meta["cycle_life"].min()) == 148
+    assert int(meta["cycle_life"].max()) == 2237
 
 
-def test_eol_and_b0007_censoring() -> None:
-    clean = pd.read_csv(RESULTS_DIR / "discharge_cycles_clean.csv")
-    expected_eol = {"B0005": 125, "B0006": 109, "B0018": 97}
-    for cid, eol_cyc in expected_eol.items():
-        sub = clean[clean["cell_id"] == cid].sort_values("cycle_index")
-        assert bool(sub["reached_eol"].iloc[0]) is True
-        assert int(sub["eol_cycle"].iloc[0]) == eol_cyc
-        assert float(sub[sub["cycle_index"] == eol_cyc]["capacity_ah"].iloc[0]) <= EOL_THRESHOLD_AH
-        assert float(sub[sub["cycle_index"] == eol_cyc - 1]["capacity_ah"].iloc[0]) > EOL_THRESHOLD_AH
-        assert float(sub[sub["cycle_index"] == eol_cyc]["rul_cycles"].iloc[0]) == 0.0
-        assert float(sub[sub["cycle_index"] == 1]["rul_cycles"].iloc[0]) == float(eol_cyc - 1)
-
-    b07 = clean[clean["cell_id"] == "B0007"]
-    assert bool(b07["reached_eol"].iloc[0]) is False
-    assert b07["eol_cycle"].isna().all()
-    assert b07["rul_cycles"].isna().all()
-    assert b07["capacity_ah"].min() > EOL_THRESHOLD_AH
+def test_qdlin_tdlin_npz_integrity() -> None:
+    npz = np.load(DATA_PROCESSED_DIR / "qdlin_tdlin.npz")
+    assert npz["cell_ids"].shape == (124,)
+    assert npz["cycles"].tolist() == EXTRACT_CYCLES
+    assert npz["Vdlin"].shape == (1000,)
+    assert npz["Qdlin"].shape == (124, len(EXTRACT_CYCLES), 1000)
+    assert npz["Tdlin"].shape == (124, len(EXTRACT_CYCLES), 1000)
+    assert int(np.isnan(npz["Qdlin"]).sum()) == 0
+    assert int(np.isnan(npz["Tdlin"]).sum()) == 0

@@ -1,0 +1,32 @@
+category,cell_id,batch_id,detail
+early_summary_glitch,b1c0,1,QD_spike@[12]=[1.539]Ah
+early_summary_glitch,b1c1,1,IR_zero_or_spike@[12]
+early_summary_glitch,b1c2,1,IR_zero_or_spike@[12]
+early_summary_glitch,b1c3,1,IR_zero_or_spike@[12]
+early_summary_glitch,b1c4,1,IR_zero_or_spike@[12]
+early_summary_glitch,b1c5,1,chargetime_spike@[13]=[418.8]min
+early_summary_glitch,b1c6,1,IR_zero_or_spike@[13]
+early_summary_glitch,b1c7,1,IR_zero_or_spike@[13]
+excluded_cell,b1c8,1,Dropped per Severson et al.: did not reach 80% capacity (0.88 Ah) in Batch 1
+excluded_cell,b1c10,1,Dropped per Severson et al.: did not reach 80% capacity (0.88 Ah) in Batch 1
+early_summary_glitch,b1c11,1,IR_zero_or_spike@[12]
+excluded_cell,b1c12,1,Dropped per Severson et al.: did not reach 80% capacity (0.88 Ah) in Batch 1
+excluded_cell,b1c13,1,Dropped per Severson et al.: did not reach 80% capacity (0.88 Ah) in Batch 1
+early_summary_glitch,b1c14,1,chargetime_spike@[13]=[419.8]min
+early_summary_glitch,b1c15,1,chargetime_spike@[13]=[419.9]min
+early_summary_glitch,b1c16,1,IR_zero_or_spike@[13]
+early_summary_glitch,b1c18,1,QD_spike@[40]=[2.884]Ah
+early_summary_glitch,b1c20,1,IR_zero_or_spike@[13]
+early_summary_glitch,b1c21,1,IR_zero_or_spike@[13]
+excluded_cell,b1c22,1,Dropped per Severson et al.: did not reach 80% capacity (0.88 Ah) in Batch 1
+merged_continuation,b2c7,2,Continuation of Batch 1 cell; appended to Batch 1 and removed from Batch 2
+merged_continuation,b2c8,2,Continuation of Batch 1 cell; appended to Batch 1 and removed from Batch 2
+merged_continuation,b2c9,2,Continuation of Batch 1 cell; appended to Batch 1 and removed from Batch 2
+merged_continuation,b2c15,2,Continuation of Batch 1 cell; appended to Batch 1 and removed from Batch 2
+merged_continuation,b2c16,2,Continuation of Batch 1 cell; appended to Batch 1 and removed from Batch 2
+excluded_cell,b3c2,3,Noisy channel excluded per Severson et al.
+excluded_cell,b3c23,3,NaN cycle_life (unfinished channel)
+excluded_cell,b3c32,3,NaN cycle_life (unfinished channel)
+excluded_cell,b3c37,3,Noisy channel excluded per Severson et al.
+excluded_cell,b3c42,3,Noisy channel excluded per Severson et al.
+excluded_cell,b3c43,3,Noisy channel excluded per Severson et al.

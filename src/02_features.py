@@ -1,19 +1,24 @@
-"""Stage 2: Per-cycle health-indicator feature engineering and Spearman correlation analysis.
+"""Stage 2: Early-cycle feature engineering (cycles <= N) and Spearman correlation analysis.
 
 Statistical note:
   Spearman rank correlation is exploratory statistics (neither supervised nor unsupervised).
-  It measures monotonic (not strictly linear) relationships and is robust to outliers.
+  It captures monotonic relationships robustly without assuming linearity.
+
+All features are built strictly from cycles 2..N (default N = 100, configurable via --n-cycles)
+using only the cached `data/processed/` files so runs complete in < 1 second.
 
 Outputs:
-  - results/features_per_cycle.csv            : Per-discharge-cycle health-indicator table
-  - results/stage2_spearman_correlations.csv  : Per-cell and pooled Spearman rho with capacity
-  - results/stage2_feature_audit.csv          : Missingness, variance, stability, and keep/drop flags
-  - figures/02_spearman_heatmap.png           : Annotated Spearman correlation heatmap
-  - figures/02_ic_curves_example.png          : Smoothed -dQ/dV (IC) curve evolution on B0005
+  - results/features_N{N}.csv                : One-row-per-cell feature table
+  - results/stage2_spearman_correlations.csv : Per-batch and pooled Spearman rho vs. log10(cycle_life)
+  - results/stage2_feature_audit.csv         : Variance, missingness, sign consistency, & batch-shift flags
+  - figures/02_spearman_heatmap.png          : Annotated Spearman correlation heatmap
+  - figures/02_delta_q_curves.png            : DeltaQ(V) curves (short vs. long life) & log-var scatter
 """
 
 from __future__ import annotations
 
+import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -24,290 +29,249 @@ if str(PROJECT_ROOT) not in sys.path:
 import matplotlib
 import numpy as np
 import pandas as pd
-import scipy.io
-from scipy.signal import savgol_filter
-from scipy.stats import spearmanr
+from scipy.stats import kurtosis, skew, spearmanr
 
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import seaborn as sns
 
 from src.config import (
-    ACTIVE_DISCHARGE_CURRENT_A,
-    ALL_EXTRACTED_FEATURES,
-    CELL_IDS,
-    CHARGE_COOLDOWN_MAX_WINDOW_S,
-    DATA_DIR,
-    DISCHARGE_COMMON_THRESHOLD_V,
-    DROPPED_FEATURES,
-    FEATURE_SET_FULL_CLEAN,
+    ALL_FEATURES,
+    BASE_COMPARE_CYCLE,
+    DATA_PROCESSED_DIR,
+    DEFAULT_N_CYCLES,
     FIGURES_DIR,
-    IC_GRID_DV,
-    IC_GRID_V_MAX,
-    IC_GRID_V_MIN,
-    IC_PEAK_V_MAX,
-    IC_PEAK_V_MIN,
-    IC_SAVGOL_POLYORDER,
-    IC_SAVGOL_WINDOW,
+    MASK_EARLY_SUMMARY_GLITCHES,
+    POLICY_FEATURES,
     RESULTS_DIR,
+    VALID_CHARGETIME_BOUNDS_MIN,
+    VALID_IR_BOUNDS_OHM,
+    VALID_QD_BOUNDS_AH,
 )
 
+POLICY_PATTERN = re.compile(r"^([0-9.]+)C\(([0-9.]+)%\)-([0-9.]+)C?")
+
 FEATURE_LABELS = {
-    "t_charge_to_4p2v_s": "Charge time to 4.2 V (s)",
-    "t_charge_temp_peak_s": "Charge T-peak time, post-cooldown (s)",
-    "t_charge_temp_peak_raw_s": "Charge T-peak time, raw argmax (s) [flagged]",
-    "t_discharge_to_2p5v_s": "Discharge time to 2.5 V (s) [flagged]",
-    "t_discharge_to_2p8v_s": "Discharge time to 2.8 V (s)",
-    "t_discharge_temp_peak_s": "Discharge T-peak time (s)",
-    "v_discharge_mean_v": "Mean active discharge voltage (V)",
-    "v_discharge_min_v": "Min active discharge voltage (V) [flagged]",
-    "discharge_duration_s": "Active discharge duration (s)",
-    "ic_peak_height_ah_per_v": "IC (-dQ/dV) peak height (Ah/V)",
-    "ic_peak_voltage_v": "IC (-dQ/dV) peak voltage (V)",
-    "ic_area_ah": "IC (-dQ/dV) area [3.25-3.90 V] (Ah)",
+    "dq_log10_var": r"$\log_{10}\,\mathrm{Var}(\Delta Q_{N-10}(V))$",
+    "dq_min": r"$\mathrm{Min}(\Delta Q_{N-10}(V))$ (Ah)",
+    "dq_mean": r"$\mathrm{Mean}(\Delta Q_{N-10}(V))$ (Ah)",
+    "dq_skew": r"$\mathrm{Skewness}(\Delta Q_{N-10}(V))$",
+    "dq_kurt": r"$\mathrm{Kurtosis}(\Delta Q_{N-10}(V))$",
+    "q_c2": "Capacity at cycle 2 (Ah)",
+    "q_cN": "Capacity at cycle N (Ah)",
+    "q_max_minus_c2": "Max(Q) − Q(cycle 2) (Ah)",
+    "q_slope_tail": "Capacity slope (cycles N−20..N)",
+    "q_intercept_tail": "Capacity intercept (cycles N−20..N)",
+    "ir_mean": "Mean internal resistance (Ω)",
+    "ir_min": "Min internal resistance (Ω)",
+    "ir_diff": "IR change (cycle N − cycle 2) (Ω)",
+    "temp_mean": "Mean cycle temperature (°C)",
+    "temp_max": "Max cycle temperature (°C)",
+    "chargetime_mean": "Mean charge time (min)",
+    "policy_c1": "Policy: Stage-1 C-rate (C1)",
+    "policy_soc_switch": "Policy: Switch SOC (%)",
+    "policy_c2": "Policy: Stage-2 C-rate (C2)",
+    "policy_eff_c": "Policy: Effective C-rate to 80%",
 }
 
 
-def compute_smoothed_ic_curve(
-    voltage: np.ndarray,
-    current: np.ndarray,
-    time_s: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute smoothed incremental capacity (-dQ/dV) on a uniform voltage grid.
-
-    Uses trapezoidal integration of |I(t)| over active discharge to form Q(V),
-    interpolates onto a uniform voltage grid, and applies a Savitzky-Golay
-    differentiating filter (deriv=1) to suppress finite-difference noise.
-    """
-    dt = np.diff(time_s, prepend=time_s[0])
-    abs_i = np.abs(current)
-    dq = 0.5 * (abs_i + np.roll(abs_i, 1)) * dt
-    dq[0] = 0.0
-    q_ah = np.cumsum(dq) / 3600.0
-
-    # Sort by voltage ascending (early discharge = high V, low Q; late = low V, high Q)
-    order = np.argsort(voltage)
-    v_sorted = voltage[order]
-    q_sorted = q_ah[order]
-
-    n_grid = round((IC_GRID_V_MAX - IC_GRID_V_MIN) / IC_GRID_DV) + 1
-    v_grid = np.linspace(IC_GRID_V_MIN, IC_GRID_V_MAX, n_grid)
-    q_grid = np.interp(v_grid, v_sorted, q_sorted)
-
-    # Because Q decreases as V increases, -dQ/dV is positive across the discharge plateau
-    neg_dq_dv = -savgol_filter(
-        q_grid,
-        window_length=IC_SAVGOL_WINDOW,
-        polyorder=IC_SAVGOL_POLYORDER,
-        deriv=1,
-        delta=IC_GRID_DV,
-    )
-    return v_grid, neg_dq_dv
+def parse_policy(policy_readable: str) -> tuple[float, float, float, float]:
+    """Parse charge policy string like '3.6C(80%)-3.6C' -> (C1, SOC_switch, C2, eff_C)."""
+    match = POLICY_PATTERN.match(policy_readable.strip())
+    if match is None:
+        return (np.nan, np.nan, np.nan, np.nan)
+    c1 = float(match.group(1))
+    soc = float(match.group(2))
+    c2 = float(match.group(3))
+    eff_c = (soc / 80.0) * c1 + ((80.0 - soc) / 80.0) * c2
+    return (c1, soc, c2, eff_c)
 
 
-def _extract_charge_features(charge_data: np.void) -> dict[str, float]:
-    """Extract time-to-4.2V and charging temperature peak time from one charge cycle."""
-    v = np.asarray(charge_data["Voltage_measured"][0], dtype=float)
-    temp = np.asarray(charge_data["Temperature_measured"][0], dtype=float)
-    t = np.asarray(charge_data["Time"][0], dtype=float)
-
-    # Filter out NaNs and single-sample voltage sensor spikes (>4.5 V or <1.0 V)
-    valid = np.isfinite(v) & np.isfinite(temp) & np.isfinite(t) & (v > 1.0) & (v < 4.5)
-    v, temp, t = v[valid], temp[valid], t[valid]
-    if v.size == 0:
-        return {
-            "t_charge_to_4p2v_s": np.nan,
-            "t_charge_temp_peak_raw_s": np.nan,
-            "t_charge_temp_peak_s": np.nan,
-        }
-
-    hits_42 = np.where(v >= 4.2)[0]
-    t_to_42 = float(t[hits_42[0]]) if hits_42.size > 0 else np.nan
-    t_peak_raw = float(t[int(np.argmax(temp))])
-
-    # Post-cooldown thermal peak: locate initial cooldown trough before CC->CV transition
-    cool_end = (
-        min(CHARGE_COOLDOWN_MAX_WINDOW_S, t_to_42)
-        if np.isfinite(t_to_42)
-        else CHARGE_COOLDOWN_MAX_WINDOW_S
-    )
-    cool_mask = t <= max(cool_end, t[0] + 1.0)
-    idx_trough = int(np.argmin(temp[cool_mask]))
-    idx_peak = idx_trough + int(np.argmax(temp[idx_trough:]))
-    t_peak_clean = float(t[idx_peak])
-
-    return {
-        "t_charge_to_4p2v_s": t_to_42,
-        "t_charge_temp_peak_raw_s": t_peak_raw,
-        "t_charge_temp_peak_s": t_peak_clean,
-    }
-
-
-def _extract_discharge_features(discharge_data: np.void) -> dict[str, float]:
-    """Extract voltage, thermal, duration, and smoothed dQ/dV features from one discharge cycle."""
-    v = np.asarray(discharge_data["Voltage_measured"][0], dtype=float)
-    cur = np.asarray(discharge_data["Current_measured"][0], dtype=float)
-    temp = np.asarray(discharge_data["Temperature_measured"][0], dtype=float)
-    t = np.asarray(discharge_data["Time"][0], dtype=float)
-
-    # Isolate active constant-current load period (excludes synchronized post-cutoff rest tail)
-    active = cur < ACTIVE_DISCHARGE_CURRENT_A
-    v_a, cur_a, t_a = v[active], cur[active], t[active]
-
-    hits_25 = np.where(v_a <= 2.5)[0]
-    t_to_25 = float(t_a[hits_25[0]]) if hits_25.size > 0 else np.nan
-
-    hits_common = np.where(v_a <= DISCHARGE_COMMON_THRESHOLD_V)[0]
-    t_to_common = float(t_a[hits_common[0]]) if hits_common.size > 0 else np.nan
-
-    t_dis_temp_peak = float(t[int(np.argmax(temp))])
-    v_mean = float(np.mean(v_a))
-    v_min = float(np.min(v_a))
-    active_dur = float(t_a[-1] - t_a[0])
-
-    # Smoothed Incremental Capacity (dQ/dV) on the plateau window [3.25, 3.90] V
-    v_grid, neg_dq_dv = compute_smoothed_ic_curve(v_a, cur_a, t_a)
-    plateau_mask = (v_grid >= IC_PEAK_V_MIN) & (v_grid <= IC_PEAK_V_MAX)
-    v_plat = v_grid[plateau_mask]
-    ic_plat = neg_dq_dv[plateau_mask]
-
-    pk_idx = int(np.argmax(ic_plat))
-    ic_peak_height = float(ic_plat[pk_idx])
-    ic_peak_voltage = float(v_plat[pk_idx])
-    ic_area = float(np.trapezoid(np.maximum(ic_plat, 0.0), v_plat))
-
-    return {
-        "t_discharge_to_2p5v_s": t_to_25,
-        "t_discharge_to_2p8v_s": t_to_common,
-        "t_discharge_temp_peak_s": t_dis_temp_peak,
-        "v_discharge_mean_v": v_mean,
-        "v_discharge_min_v": v_min,
-        "discharge_duration_s": active_dur,
-        "ic_peak_height_ah_per_v": ic_peak_height,
-        "ic_peak_voltage_v": ic_peak_voltage,
-        "ic_area_ah": ic_area,
-    }
-
-
-def extract_all_features(
-    clean_df: pd.DataFrame,
-    data_dir: Path = DATA_DIR,
+def build_feature_table(
+    n_cycles: int = DEFAULT_N_CYCLES,
+    base_cycle: int = BASE_COMPARE_CYCLE,
+    mask_glitches: bool = MASK_EARLY_SUMMARY_GLITCHES,
+    exclude_already_failed: bool = True,
+    processed_dir: Path = DATA_PROCESSED_DIR,
 ) -> pd.DataFrame:
-    """Build per-discharge-cycle health-indicator feature table for all 4 cells."""
-    meta_cols = [
-        "cell_id",
-        "cycle_index",
-        "raw_cycle_index",
-        "capacity_ah",
-        "soh",
-        "soh_pct",
-        "reached_eol",
-        "eol_cycle",
-        "rul_cycles",
-        "past_eol",
-        "delta_capacity_ah",
-        "is_regen_cycle",
-        "paired_charge_raw_idx",
-        "paired_charge_status",
-    ]
+    """Build one-row-per-cell feature table strictly from cycles 2..n_cycles."""
+    meta = pd.read_parquet(processed_dir / "cells_meta.parquet")
+    summary = pd.read_parquet(processed_dir / "summary_cycles.parquet")
+    npz = np.load(processed_dir / "qdlin_tdlin.npz")
+
+    cached_cycles = npz["cycles"].tolist()
+    if n_cycles not in cached_cycles or base_cycle not in cached_cycles:
+        raise ValueError(
+            f"Requested cycles ({base_cycle}, {n_cycles}) not in cached cycles {cached_cycles}."
+        )
+
+    i_base = cached_cycles.index(base_cycle)
+    i_n = cached_cycles.index(n_cycles)
+    qdlin_all = npz["Qdlin"]  # (124, n_cached, 1000)
+    dq_all = qdlin_all[:, i_n, :].astype(np.float64) - qdlin_all[:, i_base, :].astype(np.float64)
+
+    # Pre-group summary by cell_id for speed
+    summary_early = summary[(summary["cycle"] >= 2) & (summary["cycle"] <= n_cycles)]
+    grouped_sum = {cid: grp.sort_values("cycle") for cid, grp in summary_early.groupby("cell_id")}
 
     rows = []
-    for cell_id in CELL_IDS:
-        mat = scipy.io.loadmat(str(data_dir / f"{cell_id}.mat"))
-        cycles = mat[cell_id][0, 0]["cycle"][0]
-        sub = clean_df[clean_df["cell_id"] == cell_id].sort_values("cycle_index")
+    for idx, mrow in meta.iterrows():
+        cid = str(mrow["cell_id"])
+        cl = int(mrow["cycle_life"])
+        if exclude_already_failed and cl <= n_cycles:
+            continue
 
-        for _, row in sub.iterrows():
-            record = {col: row[col] for col in meta_cols}
+        sub = grouped_sum[cid]
+        cyc = sub["cycle"].to_numpy(dtype=float)
+        q = sub["QDischarge"].to_numpy(dtype=float)
+        ir = sub["IR"].to_numpy(dtype=float)
+        tavg = sub["Tavg"].to_numpy(dtype=float)
+        tmax = sub["Tmax"].to_numpy(dtype=float)
+        ct = sub["chargetime"].to_numpy(dtype=float)
 
-            if pd.isna(row["paired_charge_raw_idx"]):
-                chg_feats = {
-                    "t_charge_to_4p2v_s": np.nan,
-                    "t_charge_temp_peak_raw_s": np.nan,
-                    "t_charge_temp_peak_s": np.nan,
-                }
-            else:
-                chg_data = cycles[int(row["paired_charge_raw_idx"])]["data"][0, 0]
-                chg_feats = _extract_charge_features(chg_data)
+        if mask_glitches:
+            q_ok = (q >= VALID_QD_BOUNDS_AH[0]) & (q <= VALID_QD_BOUNDS_AH[1])
+            ir_ok = (ir > VALID_IR_BOUNDS_OHM[0]) & (ir <= VALID_IR_BOUNDS_OHM[1])
+            ct_ok = (ct > VALID_CHARGETIME_BOUNDS_MIN[0]) & (ct <= VALID_CHARGETIME_BOUNDS_MIN[1])
+        else:
+            q_ok = np.isfinite(q)
+            ir_ok = np.isfinite(ir)
+            ct_ok = np.isfinite(ct)
 
-            dis_data = cycles[int(row["raw_cycle_index"])]["data"][0, 0]
-            dis_feats = _extract_discharge_features(dis_data)
+        # Capacity descriptors strictly <= n_cycles
+        q_valid = q[q_ok]
+        cyc_q = cyc[q_ok]
+        q_c2 = float(q_valid[0])
+        q_cn = float(q_valid[-1])
+        q_max_minus_c2 = float(np.max(q_valid) - q_c2)
 
-            record.update(chg_feats)
-            record.update(dis_feats)
-            rows.append(record)
+        tail_start = max(2.0, float(n_cycles - 20))
+        tail_mask = cyc_q >= tail_start
+        slope, intercept = np.polyfit(cyc_q[tail_mask], q_valid[tail_mask], 1)
+
+        # Internal resistance, temperature, charge time over 2..n_cycles
+        ir_valid = ir[ir_ok]
+        ir_mean = float(np.mean(ir_valid))
+        ir_min = float(np.min(ir_valid))
+        ir_diff = float(ir_valid[-1] - ir_valid[0])
+
+        temp_mean = float(np.mean(tavg))
+        temp_max = float(np.max(tmax))
+        ct_mean = float(np.mean(ct[ct_ok]))
+
+        # Delta Q(V) = Q_N(V) - Q_10(V) on Vdlin
+        dq_i = dq_all[idx]
+        dq_var = float(np.var(dq_i, ddof=1))
+        dq_log10_var = float(np.log10(max(dq_var, 1e-12)))
+        dq_min = float(np.min(dq_i))
+        dq_mean = float(np.mean(dq_i))
+        dq_skew = float(skew(dq_i))
+        dq_kurt = float(kurtosis(dq_i))
+
+        c1, soc, c2, eff_c = parse_policy(str(mrow["policy_readable"]))
+
+        rows.append(
+            {
+                "cell_idx": int(mrow["cell_idx"]),
+                "cell_id": cid,
+                "batch_id": int(mrow["batch_id"]),
+                "severson_split": str(mrow["severson_split"]),
+                "policy_readable": str(mrow["policy_readable"]),
+                "cycle_life": cl,
+                "log10_cycle_life": float(mrow["log10_cycle_life"]),
+                "n_cycles_used": n_cycles,
+                "dq_log10_var": dq_log10_var,
+                "dq_min": dq_min,
+                "dq_mean": dq_mean,
+                "dq_skew": dq_skew,
+                "dq_kurt": dq_kurt,
+                "q_c2": q_c2,
+                "q_cN": q_cn,
+                "q_max_minus_c2": q_max_minus_c2,
+                "q_slope_tail": float(slope),
+                "q_intercept_tail": float(intercept),
+                "ir_mean": ir_mean,
+                "ir_min": ir_min,
+                "ir_diff": ir_diff,
+                "temp_mean": temp_mean,
+                "temp_max": temp_max,
+                "chargetime_mean": ct_mean,
+                "policy_c1": c1,
+                "policy_soc_switch": soc,
+                "policy_c2": c2,
+                "policy_eff_c": eff_c,
+            }
+        )
 
     return pd.DataFrame(rows)
 
 
-def compute_spearman_and_audit(
-    features_df: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute per-cell + pooled Spearman correlations and feature stability audit."""
+def compute_spearman_and_audit(feat_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute per-batch and pooled Spearman correlations and audit stability/batch shift."""
     corr_rows = []
     audit_rows = []
 
-    for feat in ALL_EXTRACTED_FEATURES:
-        per_cell_rho: dict[str, float] = {}
-        per_cell_missing_pct: dict[str, float] = {}
-        per_cell_std: dict[str, float] = {}
+    for feat in ALL_FEATURES:
+        per_batch_rho: dict[str, float] = {}
+        for bid in (1, 2, 3):
+            sub = feat_df[feat_df["batch_id"] == bid]
+            rho, _ = spearmanr(sub[feat], sub["log10_cycle_life"])
+            per_batch_rho[f"batch_{bid}"] = float(rho)
 
-        for cell_id in CELL_IDS:
-            sub = features_df[features_df["cell_id"] == cell_id]
-            vals = sub[feat]
-            n_tot = len(sub)
-            n_valid = int(vals.notna().sum())
-            per_cell_missing_pct[cell_id] = 100.0 * (n_tot - n_valid) / n_tot
-            per_cell_std[cell_id] = float(vals.std()) if n_valid >= 2 else np.nan
+        pooled_rho, pooled_p = spearmanr(feat_df[feat], feat_df["log10_cycle_life"])
+        pooled_rho = float(pooled_rho)
 
-            # Require >= 10 valid points to compute a meaningful Spearman correlation
-            if n_valid >= 10 and vals.nunique(dropna=True) > 1:
-                valid_mask = vals.notna()
-                rho, _ = spearmanr(vals[valid_mask], sub.loc[valid_mask, "capacity_ah"])
-                per_cell_rho[cell_id] = float(rho)
-            else:
-                per_cell_rho[cell_id] = np.nan
+        b_rhos = [per_batch_rho["batch_1"], per_batch_rho["batch_2"], per_batch_rho["batch_3"]]
+        all_pos = all(r > 0 for r in b_rhos)
+        all_neg = all(r < 0 for r in b_rhos)
+        sign_consistent_batches = all_pos or all_neg
 
-        # Pooled Spearman across all valid rows
-        valid_all = features_df[feat].notna()
-        pooled_rho, _ = spearmanr(
-            features_df.loc[valid_all, feat],
-            features_df.loc[valid_all, "capacity_ah"],
-        )
+        # Detect Simpson's paradox: consistent sign inside every batch, OPPOSITE sign when pooled
+        simpsons_paradox = (all_pos and pooled_rho < -0.1) or (all_neg and pooled_rho > 0.1)
 
-        valid_rhos = [r for r in per_cell_rho.values() if np.isfinite(r)]
-        sign_consistent = len(valid_rhos) == len(CELL_IDS) and (
-            all(r > 0 for r in valid_rhos) or all(r < 0 for r in valid_rhos)
-        )
-        max_missing_pct = max(per_cell_missing_pct.values())
-        min_std = float(np.nanmin(list(per_cell_std.values())))
+        std_all = float(feat_df[feat].std())
+        n_missing = int(feat_df[feat].isna().sum())
+        is_constant = std_all < 1e-12
 
-        is_dropped = feat in DROPPED_FEATURES
-        status = "drop_flagged" if is_dropped else "keep"
-        reason = DROPPED_FEATURES.get(feat, "Stable and monotonic across all 4 cells")
+        flags: list[str] = []
+        if is_constant:
+            flags.append("constant")
+        if simpsons_paradox:
+            flags.append("batch_shift_simpsons_paradox")
+        elif not sign_consistent_batches:
+            flags.append("sign_flips_across_batches")
+        if abs(pooled_rho) < 0.15 and max(abs(r) for r in b_rhos) < 0.35:
+            flags.append("weak_marginal_signal")
+        if feat in POLICY_FEATURES:
+            flags.append("policy_descriptor")
+
+        flag_str = ";".join(flags) if flags else "stable_consistent"
 
         corr_rows.append(
             {
                 "feature": feat,
                 "label": FEATURE_LABELS[feat],
-                **per_cell_rho,
-                "pooled_all_cells": float(pooled_rho),
-                "status": status,
+                "feature_group": "policy" if feat in POLICY_FEATURES else "sensor",
+                **per_batch_rho,
+                "pooled_all_124": pooled_rho,
+                "pooled_p_value": float(pooled_p),
+                "flag": flag_str,
             }
         )
         audit_rows.append(
             {
                 "feature": feat,
-                "status": status,
-                "total_missing": int(features_df[feat].isna().sum()),
-                "max_cell_missing_pct": round(max_missing_pct, 2),
-                "min_cell_std": round(min_std, 4),
-                "min_abs_cell_rho": round(min(abs(r) for r in valid_rhos), 4)
-                if valid_rhos
-                else np.nan,
-                "pooled_rho": round(float(pooled_rho), 4),
-                "sign_consistent_all_4_cells": sign_consistent,
-                "note": reason,
+                "feature_group": "policy" if feat in POLICY_FEATURES else "sensor",
+                "n_missing": n_missing,
+                "std": round(std_all, 6),
+                "batch_1_rho": round(per_batch_rho["batch_1"], 3),
+                "batch_2_rho": round(per_batch_rho["batch_2"], 3),
+                "batch_3_rho": round(per_batch_rho["batch_3"], 3),
+                "pooled_rho": round(pooled_rho, 3),
+                "sign_consistent_batches": sign_consistent_batches,
+                "simpsons_paradox": simpsons_paradox,
+                "flag": flag_str,
             }
         )
 
@@ -318,32 +282,34 @@ def compute_spearman_and_audit(
 
 def plot_spearman_heatmap(
     corr_df: pd.DataFrame,
+    n_cycles: int = DEFAULT_N_CYCLES,
     out_path: Path = FIGURES_DIR / "02_spearman_heatmap.png",
 ) -> None:
-    """Plot annotated Spearman rank correlation heatmap (kept features above, flagged below)."""
+    """Plot per-batch and pooled Spearman correlation heatmap vs. log10(cycle_life)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Order kept features first, then flagged/dropped features
-    kept = corr_df[corr_df["status"] == "keep"]
-    flagged = corr_df[corr_df["status"] != "keep"]
-    ordered = pd.concat([kept, flagged], ignore_index=True)
+    # Sort sensor features by |pooled_all_124| descending, followed by policy features
+    sensors = corr_df[corr_df["feature_group"] == "sensor"].copy()
+    sensors["abs_rho"] = sensors["pooled_all_124"].abs()
+    sensors = sensors.sort_values("abs_rho", ascending=False)
 
-    cols = [*CELL_IDS, "pooled_all_cells"]
-    display_cols = [*CELL_IDS, "Pooled\n(4 cells)"]
+    policies = corr_df[corr_df["feature_group"] == "policy"].copy()
+    policies["abs_rho"] = policies["pooled_all_124"].abs()
+    policies = policies.sort_values("abs_rho", ascending=False)
+
+    ordered = pd.concat([sensors, policies], ignore_index=True)
+    cols = ["batch_1", "batch_2", "batch_3", "pooled_all_124"]
+    display_cols = ["Batch 1\n(n=41)", "Batch 2\n(n=43)", "Batch 3\n(n=40)", "All Cells\n(n=124)"]
     mat = ordered[cols].to_numpy(dtype=float)
 
-    # Custom annotations so NaN shows why it's missing
-    annot = np.empty(mat.shape, dtype=object)
-    for i in range(mat.shape[0]):
-        for j in range(mat.shape[1]):
-            val = mat[i, j]
-            if np.isnan(val):
-                annot[i, j] = "N/A\n(97% miss)"
-            else:
-                annot[i, j] = f"{val:+.3f}"
+    labels = [
+        lbl.replace("N-10", f"{n_cycles}-10")
+        .replace("N−20..N", f"{n_cycles - 20}..{n_cycles}")
+        .replace("cycle N", f"cycle {n_cycles}")
+        for lbl in ordered["label"].tolist()
+    ]
 
-    fig, ax = plt.subplots(figsize=(9.6, 6.8), dpi=200)
-    ax.set_facecolor("#EAEAEA")
+    fig, ax = plt.subplots(figsize=(9.5, 8.8), dpi=200)
     sns.heatmap(
         mat,
         ax=ax,
@@ -351,173 +317,212 @@ def plot_spearman_heatmap(
         vmin=-1.0,
         vmax=1.0,
         center=0.0,
-        annot=annot,
-        fmt="",
-        annot_kws={"fontsize": 8.8, "fontweight": "bold"},
+        annot=True,
+        fmt="+.2f",
+        annot_kws={"fontsize": 8.6, "fontweight": "bold"},
         linewidths=0.6,
         linecolor="white",
-        cbar_kws={"label": "Spearman Rank Correlation (ρ) with Capacity"},
+        cbar_kws={"label": "Spearman Rank Correlation (ρ) with log10(Cycle Life)"},
         xticklabels=display_cols,
-        yticklabels=ordered["label"].tolist(),
+        yticklabels=labels,
     )
 
-    # Explicitly label NaN cells (seaborn skips annotating masked NaN entries)
-    for i in range(mat.shape[0]):
-        for j in range(mat.shape[1]):
-            if np.isnan(mat[i, j]):
-                ax.text(
-                    j + 0.5,
-                    i + 0.5,
-                    annot[i, j],
-                    ha="center",
-                    va="center",
-                    fontsize=8.2,
-                    fontweight="bold",
-                    color="#444444",
-                )
-
-    # Visual divider between kept modeling features and flagged/dropped features
-    n_kept = len(kept)
-    ax.axhline(n_kept, color="#111111", linewidth=2.2, linestyle="--")
-    ax.axvline(len(CELL_IDS), color="#222222", linewidth=1.4, linestyle="-")
+    ax.axhline(len(sensors), color="#111111", linewidth=2.2, linestyle="--")
+    ax.axvline(3, color="#222222", linewidth=1.4, linestyle="-")
 
     ax.set_title(
-        "Stage 2: Spearman Rank Correlation of Health Indicators with Discharge Capacity\n"
-        "(Above dashed line: kept modeling features | Below: flagged & dropped)",
-        fontsize=11.0,
+        f"Stage 2: Spearman Correlation of Early-Cycle Features (Cycles ≤ {n_cycles}) with log10(Cycle Life)\n"
+        "(Above dashed line: 16 sensor features | Below: 4 charge-policy descriptors)",
+        fontsize=10.8,
         fontweight="bold",
         pad=12,
     )
-    ax.tick_params(axis="y", labelsize=9.0)
-    ax.tick_params(axis="x", labelsize=9.5)
+    ax.tick_params(axis="y", labelsize=8.8)
+    ax.tick_params(axis="x", labelsize=9.3)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
 
 
-def plot_ic_curves_example(
-    clean_df: pd.DataFrame,
-    cell_id: str = "B0005",
-    data_dir: Path = DATA_DIR,
-    out_path: Path = FIGURES_DIR / "02_ic_curves_example.png",
+def plot_delta_q_curves(
+    feat_df: pd.DataFrame,
+    n_cycles: int = DEFAULT_N_CYCLES,
+    base_cycle: int = BASE_COMPARE_CYCLE,
+    processed_dir: Path = DATA_PROCESSED_DIR,
+    out_path: Path = FIGURES_DIR / "02_delta_q_curves.png",
 ) -> None:
-    """Plot smoothed -dQ/dV (incremental capacity) curves across aging for one cell."""
+    """Plot DeltaQ_{N-10}(V) curves for short- vs. long-life cells and log10(Var) vs. cycle life."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    mat = scipy.io.loadmat(str(data_dir / f"{cell_id}.mat"))
-    cycles = mat[cell_id][0, 0]["cycle"][0]
-    sub = clean_df[clean_df["cell_id"] == cell_id].sort_values("cycle_index")
+    npz = np.load(processed_dir / "qdlin_tdlin.npz")
+    cycles = npz["cycles"].tolist()
+    vdlin = npz["Vdlin"].astype(float)
+    qdlin = npz["Qdlin"].astype(float)
+    dq_all = qdlin[:, cycles.index(n_cycles), :] - qdlin[:, cycles.index(base_cycle), :]
 
-    sample_cycles = [1, 40, 80, 120, 160]
-    colors = plt.cm.viridis(np.linspace(0.05, 0.90, len(sample_cycles)))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 5.0), dpi=200)
 
-    fig, ax = plt.subplots(figsize=(8.2, 4.7), dpi=200)
-    for cyc_num, color in zip(sample_cycles, colors, strict=True):
-        row = sub[sub["cycle_index"] == cyc_num].iloc[0]
-        d = cycles[int(row["raw_cycle_index"])]["data"][0, 0]
-        v = np.asarray(d["Voltage_measured"][0], dtype=float)
-        cur = np.asarray(d["Current_measured"][0], dtype=float)
-        t = np.asarray(d["Time"][0], dtype=float)
-        act = cur < ACTIVE_DISCHARGE_CURRENT_A
-        v_grid, neg_dq_dv = compute_smoothed_ic_curve(v[act], cur[act], t[act])
+    # Panel 1: Stratified sample of 28 cells' DeltaQ(V) curves colored by cycle life
+    ordered = feat_df.sort_values("cycle_life").reset_index(drop=True)
+    pick = np.unique(np.linspace(0, len(ordered) - 1, 28).round().astype(int))
+    sample = ordered.iloc[pick]
 
-        mask = (v_grid >= IC_PEAK_V_MIN) & (v_grid <= IC_PEAK_V_MAX)
-        vg, ic = v_grid[mask], neg_dq_dv[mask]
-        pk = int(np.argmax(ic))
-
-        ax.plot(
-            vg,
-            ic,
-            color=color,
-            linewidth=2.2,
-            label=f"Cycle {cyc_num:3d} (SOH = {row['soh_pct']:.1f}%)",
-        )
-        ax.scatter([vg[pk]], [ic[pk]], color=color, edgecolor="black", s=45, zorder=5)
-
-    ax.annotate(
-        "Aging shifts IC peak\ndownward & left\n(loss of active material\n+ higher resistance)",
-        xy=(3.412, 2.80),
-        xytext=(3.265, 4.75),
-        fontsize=8.6,
-        arrowprops={"arrowstyle": "->", "color": "#333333", "lw": 1.3},
-        bbox={"boxstyle": "round,pad=0.35", "fc": "white", "ec": "#666666", "alpha": 0.95},
+    cmap = plt.cm.viridis
+    norm = mcolors.Normalize(
+        vmin=float(feat_df["cycle_life"].min()),
+        vmax=float(feat_df["cycle_life"].max()),
     )
 
-    ax.set_title(
-        f"Smoothed Incremental Capacity (−dQ/dV) Evolution on Cell {cell_id}\n"
-        f"(Savitzky-Golay filter: window={IC_SAVGOL_WINDOW} pts / 0.10 V, polyorder={IC_SAVGOL_POLYORDER})",
+    for _, row in sample.iterrows():
+        cidx = int(row["cell_idx"])
+        cl = float(row["cycle_life"])
+        ax1.plot(dq_all[cidx], vdlin, color=cmap(norm(cl)), linewidth=1.4, alpha=0.88)
+
+    ax1.axvline(0.0, color="#555555", linestyle="--", linewidth=1.0, alpha=0.7)
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax1, pad=0.02)
+    cbar.set_label("Cycle Life (cycles)", fontsize=9.5)
+
+    ax1.annotate(
+        "Short-life cells show a\npronounced voltage-curve\nshift by cycle 100",
+        xy=(-0.065, 2.90),
+        xytext=(-0.105, 2.20),
+        fontsize=8.6,
+        arrowprops={"arrowstyle": "->", "color": "#333333", "lw": 1.2},
+        bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": "#666666", "alpha": 0.94},
+    )
+    ax1.set_title(
+        f"Discharge Voltage Curve Shift: $\\Delta Q_{{{n_cycles}-{base_cycle}}}(V)$\n(n = {len(sample)} stratified cells)",
         fontsize=10.8,
         fontweight="bold",
     )
-    ax.set_xlabel("Discharge Terminal Voltage (V)", fontsize=10.2)
-    ax.set_ylabel("Incremental Capacity −dQ/dV (Ah/V)", fontsize=10.2)
-    ax.set_xlim(IC_PEAK_V_MIN, IC_PEAK_V_MAX)
-    ax.set_ylim(0.0, 6.5)
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="upper right", fontsize=8.8, framealpha=0.92)
+    ax1.set_xlabel(
+        f"$\\Delta Q_{{{n_cycles}-{base_cycle}}}(V) = Q_{{{n_cycles}}}(V) - Q_{{{base_cycle}}}(V)$ (Ah)",
+        fontsize=9.8,
+    )
+    ax1.set_ylabel("Discharge Voltage (V)", fontsize=9.8)
+    ax1.set_ylim(2.0, 3.55)
+    ax1.grid(True, linestyle="--", alpha=0.35)
 
-    fig.tight_layout()
+    # Panel 2: Key predictor log10(Var(DeltaQ)) vs. log10(cycle_life), colored by batch
+    batch_colors = {1: "#0072B2", 2: "#D55E00", 3: "#009E73"}
+    batch_markers = {1: "o", 2: "s", 3: "^"}
+
+    for bid in (1, 2, 3):
+        sub = feat_df[feat_df["batch_id"] == bid]
+        ax2.scatter(
+            sub["dq_log10_var"],
+            sub["cycle_life"],
+            color=batch_colors[bid],
+            marker=batch_markers[bid],
+            edgecolor="white",
+            linewidth=0.5,
+            s=46,
+            alpha=0.90,
+            label=f"Batch {bid} (n={len(sub)})",
+        )
+
+    # Fit simple linear line in log10-log10 space on Severson train set
+    tr = feat_df["severson_split"] == "train"
+    m_slope, m_int = np.polyfit(
+        feat_df.loc[tr, "dq_log10_var"],
+        feat_df.loc[tr, "log10_cycle_life"],
+        1,
+    )
+    x_grid = np.linspace(feat_df["dq_log10_var"].min() - 0.1, feat_df["dq_log10_var"].max() + 0.1, 100)
+    ax2.plot(
+        x_grid,
+        10.0 ** (m_slope * x_grid + m_int),
+        color="#111111",
+        linestyle="--",
+        linewidth=1.6,
+        label="Train-set linear fit (log–log)",
+    )
+
+    rho_all, _ = spearmanr(feat_df["dq_log10_var"], feat_df["log10_cycle_life"])
+    ax2.set_yscale("log")
+    ax2.set_yticks([200, 400, 600, 1000, 1500, 2200])
+    ax2.get_yaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax2.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax2.set_title(
+        f"Strongest Single Feature vs. Cycle Life (Spearman ρ = {rho_all:+.3f})",
+        fontsize=10.8,
+        fontweight="bold",
+    )
+    ax2.set_xlabel(f"$\\log_{{10}}\\,\\mathrm{{Var}}(\\Delta Q_{{{n_cycles}-{base_cycle}}}(V))$", fontsize=9.8)
+    ax2.set_ylabel("Cycle Life (log scale, cycles)", fontsize=9.8)
+    ax2.grid(True, which="both", linestyle="--", alpha=0.35)
+    ax2.legend(loc="lower left", fontsize=8.6, framealpha=0.92)
+
+    fig.suptitle(
+        "Severson et al. Insight: Early Voltage-Curve Variance Predicts Cycle Life Before Capacity Fades",
+        fontsize=11.8,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
 
 
 def run_stage2(
-    data_dir: Path = DATA_DIR,
+    n_cycles: int = DEFAULT_N_CYCLES,
+    mask_glitches: bool = MASK_EARLY_SUMMARY_GLITCHES,
+    processed_dir: Path = DATA_PROCESSED_DIR,
     results_dir: Path = RESULTS_DIR,
     figures_dir: Path = FIGURES_DIR,
 ) -> dict[str, pd.DataFrame]:
-    """Execute Stage 2 end-to-end and write feature tables and correlation plots."""
-    clean_path = results_dir / "discharge_cycles_clean.csv"
-    if not clean_path.exists():
-        raise FileNotFoundError(
-            f"Missing {clean_path}. Run Stage 1 (`uv run python src/01_load_clean.py`) first."
-        )
+    """Execute Stage 2 end-to-end: build features, compute Spearman audit, and plot."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
 
-    clean_df = pd.read_csv(clean_path)
-    features_df = extract_all_features(clean_df, data_dir=data_dir)
-    corr_df, audit_df = compute_spearman_and_audit(features_df)
+    feat_df = build_feature_table(
+        n_cycles=n_cycles,
+        base_cycle=BASE_COMPARE_CYCLE,
+        mask_glitches=mask_glitches,
+        exclude_already_failed=True,
+        processed_dir=processed_dir,
+    )
+    corr_df, audit_df = compute_spearman_and_audit(feat_df)
 
-    features_df.to_csv(results_dir / "features_per_cycle.csv", index=False)
+    feat_path = results_dir / f"features_N{n_cycles}.csv"
+    feat_df.to_csv(feat_path, index=False)
     corr_df.to_csv(results_dir / "stage2_spearman_correlations.csv", index=False)
     audit_df.to_csv(results_dir / "stage2_feature_audit.csv", index=False)
 
-    plot_spearman_heatmap(corr_df, out_path=figures_dir / "02_spearman_heatmap.png")
-    plot_ic_curves_example(
-        clean_df,
-        cell_id="B0005",
-        data_dir=data_dir,
-        out_path=figures_dir / "02_ic_curves_example.png",
+    plot_spearman_heatmap(
+        corr_df,
+        n_cycles=n_cycles,
+        out_path=figures_dir / "02_spearman_heatmap.png",
+    )
+    plot_delta_q_curves(
+        feat_df,
+        n_cycles=n_cycles,
+        base_cycle=BASE_COMPARE_CYCLE,
+        processed_dir=processed_dir,
+        out_path=figures_dir / "02_delta_q_curves.png",
     )
 
-    print("=== Stage 2 Complete ===")
-    print(f"Extracted {len(ALL_EXTRACTED_FEATURES)} features across {len(features_df)} cycles.")
-    print(f"Kept {len(FEATURE_SET_FULL_CLEAN)} clean features; flagged/dropped {len(DROPPED_FEATURES)}.")
-    print("\n--- Spearman Correlation with Capacity (per cell & pooled) ---")
+    print(f"=== Stage 2 Complete (N = {n_cycles}, glitch_mask={mask_glitches}) ===")
+    print(f"Saved {len(feat_df)} cells x {len(ALL_FEATURES)} features -> {feat_path.name}")
+    print("\n--- Spearman Correlation with log10(Cycle Life) ---")
     print(
-        corr_df[["feature", *CELL_IDS, "pooled_all_cells", "status"]].to_string(
-            index=False, float_format=lambda x: f"{x:+.3f}"
-        )
-    )
-    print("\n--- Feature Stability Audit ---")
-    print(
-        audit_df[
-            [
-                "feature",
-                "status",
-                "total_missing",
-                "max_cell_missing_pct",
-                "sign_consistent_all_4_cells",
-                "note",
-            ]
-        ].to_string(index=False)
+        corr_df[
+            ["feature", "feature_group", "batch_1", "batch_2", "batch_3", "pooled_all_124", "flag"]
+        ].to_string(index=False, float_format=lambda x: f"{x:+.3f}")
     )
 
-    return {
-        "features": features_df,
-        "correlations": corr_df,
-        "audit": audit_df,
-    }
+    return {"features": feat_df, "correlations": corr_df, "audit": audit_df}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 2: Early-cycle feature engineering.")
+    parser.add_argument("--n-cycles", type=int, default=DEFAULT_N_CYCLES)
+    parser.add_argument("--no-glitch-mask", action="store_true")
+    args = parser.parse_args()
+    run_stage2(n_cycles=args.n_cycles, mask_glitches=not args.no_glitch_mask)
 
 
 if __name__ == "__main__":
-    run_stage2()
+    main()

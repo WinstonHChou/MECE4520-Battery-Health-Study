@@ -1,5 +1,0 @@
-cell_id,n_discharge_cycles,nominal_cutoff_v,initial_capacity_ah,initial_soh_pct,min_capacity_ah,min_soh_pct,min_capacity_cycle,final_capacity_ah,config_eol_threshold_ah,reached_config_eol,eol_cycle_config,rated_70pct_threshold_ah,reached_rated_70pct,eol_cycle_rated_70pct,init_70pct_threshold_ah,reached_init_70pct,eol_cycle_init_70pct,rated_75pct_threshold_ah,reached_rated_75pct,eol_cycle_rated_75pct,n_regen_cycles_dC_gt_0,n_large_regen_dC_gt_0.02Ah
-B0005,168,2.7,1.8565,92.82,1.2875,64.37,166,1.3251,1.4,True,125.0,1.4,True,125.0,1.2995,True,162.0,1.5,True,99.0,36,7
-B0006,168,2.5,2.0353,101.77,1.1538,57.69,164,1.1857,1.4,True,109.0,1.4,True,109.0,1.4247,True,102.0,1.5,True,76.0,27,11
-B0007,168,2.2,1.8911,94.55,1.4005,70.02,166,1.4325,1.4,False,,1.4,False,,1.3237,False,,1.5,True,126.0,47,7
-B0018,132,2.5,1.855,92.75,1.3411,67.05,132,1.3411,1.4,True,97.0,1.4,True,97.0,1.2985,False,,1.5,True,70.0,21,9

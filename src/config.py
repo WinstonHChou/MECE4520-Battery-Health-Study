@@ -1,93 +1,107 @@
-"""Central configuration for the MECE 4520 Battery Health Study.
+"""Central configuration for the MECE 4520 MATR / Severson et al. (2019) Battery Study.
 
-All design choices that affect downstream results (EOL threshold, rated capacity,
-chronological split ratio, random seed, cell list) are defined here so they can
-be inspected, overridden via CLI/config, and logged reproducibly.
+All design choices that affect downstream results (early-cycle horizon N, extracted
+cycle grid, target transform, feature sets, split protocol, random seed) live here
+as explicit configuration constants so every stage is reproducible and auditable.
 """
 
 from pathlib import Path
 
 # Project directories
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
+DATA_PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 FIGURES_DIR = PROJECT_ROOT / "figures"
 RESULTS_DIR = PROJECT_ROOT / "results"
 
 # Reproducibility
 RANDOM_SEED = 42
 
-# Dataset definition (NASA PCoE Li-ion Battery Aging Dataset, 18650 cells at 24 C)
-CELL_IDS = ["B0005", "B0006", "B0007", "B0018"]
-
-# Nominal / rated capacity (Ah) per NASA PCoE documentation
-RATED_CAPACITY_AH = 2.0
-
-# End-of-life (EOL) threshold configuration
-# Default: 1.40 Ah, which equals 70% of the 2.0 Ah rated capacity.
-EOL_THRESHOLD_AH = 1.40
-EOL_THRESHOLD_RATED_FRACTION = 0.70  # 0.70 * 2.0 Ah = 1.40 Ah
-
-# Sensitivity thresholds reported alongside the default in Stage 1
-ALT_EOL_RATED_FRACTION_75 = 0.75  # 1.50 Ah (all 4 cells cross this threshold)
-ALT_EOL_INITIAL_FRACTION_70 = 0.70  # 70% of each cell's cycle-1 measured capacity
-
-# Validation split configuration (used in Stages 3-4)
-CHRONO_TRAIN_FRACTION = 0.60
-
-# Known nominal discharge cutoff voltages from NASA PCoE README (Volts)
-NOMINAL_DISCHARGE_CUTOFF_V = {
-    "B0005": 2.7,
-    "B0006": 2.5,
-    "B0007": 2.2,
-    "B0018": 2.5,
+# MATR / Severson et al. (2019) raw HDF5 v7.3 batch files
+# Official portal: https://data.matr.io/1/projects/5d80e633f405260001c0b60a
+BATCH_FILES = {
+    1: {
+        "name": "batch1",
+        "filename": "2017-05-12_batchdata_updated_struct_errorcorrect.mat",
+        "url": "https://data.matr.io/1/api/v1/file/5c86c0b5fa2ede00015ddf66/download",
+        "expected_bytes": 3_025_320_241,
+    },
+    2: {
+        "name": "batch2",
+        "filename": "2017-06-30_batchdata_updated_struct_errorcorrect.mat",
+        "url": "https://data.matr.io/1/api/v1/file/5c86bf13fa2ede00015ddd82/download",
+        "expected_bytes": 2_007_331_155,
+    },
+    3: {
+        "name": "batch3",
+        "filename": "2018-04-12_batchdata_updated_struct_errorcorrect.mat",
+        "url": "https://data.matr.io/1/api/v1/file/5c86bd64fa2ede00015ddbb2/download",
+        "expected_bytes": 3_236_690_412,
+    },
 }
 
-# Stage 2: Feature extraction configuration
-ACTIVE_DISCHARGE_CURRENT_A = -1.0  # Active load threshold (nominal discharge is -2.0 A)
-CHARGE_COOLDOWN_MAX_WINDOW_S = 1800.0  # Window to locate post-discharge thermal trough
-DISCHARGE_COMMON_THRESHOLD_V = 2.8  # Common voltage reached by 100% of cycles in all 4 cells
+# Published data-cleaning rules from Severson et al. (2019) Load Data.ipynb / LoadData.m
+# 1. Batch 1 cells that did not reach 80% capacity (excluded from the 124-cell benchmark)
+BATCH1_DROP_INDICES = [8, 10, 12, 13, 22]
 
-# Incremental capacity (dQ/dV) Savitzky-Golay smoothing parameters
-IC_GRID_V_MIN = 3.10
-IC_GRID_V_MAX = 3.95
-IC_GRID_DV = 0.005
-IC_PEAK_V_MIN = 3.25
-IC_PEAK_V_MAX = 3.90
-IC_SAVGOL_WINDOW = 21  # 21 * 0.005 V = 0.10 V smoothing window
-IC_SAVGOL_POLYORDER = 3
-
-# Feature sets for downstream modeling (configurable flag)
-ALL_EXTRACTED_FEATURES = [
-    "t_charge_to_4p2v_s",
-    "t_charge_temp_peak_s",
-    "t_charge_temp_peak_raw_s",
-    "t_discharge_to_2p5v_s",
-    "t_discharge_to_2p8v_s",
-    "t_discharge_temp_peak_s",
-    "v_discharge_mean_v",
-    "v_discharge_min_v",
-    "discharge_duration_s",
-    "ic_peak_height_ah_per_v",
-    "ic_peak_voltage_v",
-    "ic_area_ah",
-]
-
-# Features flagged as unstable or cutoff-dependent and dropped from cross-cell modeling
-DROPPED_FEATURES = {
-    "t_discharge_to_2p5v_s": "97.0% missing on B0005 (nominal cutoff 2.7 V); replaced by t_discharge_to_2p8v_s",
-    "v_discharge_min_v": "Controlled by testbed cutoff voltage (2.2-2.7 V); flips Spearman sign across cells",
-    "t_charge_temp_peak_raw_s": "Corrupted by residual discharge heat at t=0 (102/132 cycles on B0018); replaced by post-cooldown peak",
+# 2. Batch 2 cells that were continuations of Batch 1 cells (merged into Batch 1, dropped from Batch 2)
+#    Mapping: batch1_idx -> (batch2_idx, published_add_len)
+BATCH2_CONTINUATION_MAP = {
+    0: (7, 662),
+    1: (8, 981),
+    2: (9, 1060),
+    3: (15, 208),
+    4: (16, 482),
 }
 
-# Clean modeling feature sets
-FEATURE_SET_FULL_CLEAN = [f for f in ALL_EXTRACTED_FEATURES if f not in DROPPED_FEATURES]
+# 3. Batch 3 noisy / incomplete channels (excluded from the 124-cell benchmark)
+BATCH3_DROP_INDICES = [2, 23, 32, 37, 42, 43]
 
-# Non-duration / indirect feature subset (excludes features tightly tied to 2A * discharge_time)
-FEATURE_SET_INDIRECT_ONLY = [
-    "t_charge_to_4p2v_s",
-    "t_charge_temp_peak_s",
-    "v_discharge_mean_v",
-    "ic_peak_height_ah_per_v",
-    "ic_peak_voltage_v",
+# Stage 1: Configurable cycle indices to cache Qdlin / Tdlin (1-indexed cycle numbers)
+# Includes base cycles (2, 10) and all Stage 4 early-cycle sweep horizons (20..150)
+EXTRACT_CYCLES = [2, 10, 20, 30, 40, 50, 70, 100, 150]
+
+# Stage 2-4 modeling defaults (overridable via CLI flags)
+DEFAULT_N_CYCLES = 100
+BASE_COMPARE_CYCLE = 10
+SWEEP_N_VALUES = [20, 30, 40, 50, 70, 100, 150]
+TARGET_TRANSFORM = "log10"  # Predict log10(cycle_life); report metrics back in cycles
+N_RANDOM_SPLITS = 25
+RANDOM_TEST_SIZE = 0.20
+
+# Stage 2 physical glitch-masking flag (strictly per-cell inside cycles 2..N; zero leakage)
+MASK_EARLY_SUMMARY_GLITCHES = True
+VALID_QD_BOUNDS_AH = (0.70, 1.20)
+VALID_IR_BOUNDS_OHM = (0.005, 0.05)
+VALID_CHARGETIME_BOUNDS_MIN = (0.0, 60.0)
+
+# Stage 2/3 feature sets (configurable flag)
+SENSOR_FEATURES = [
+    "dq_log10_var",
+    "dq_min",
+    "dq_mean",
+    "dq_skew",
+    "dq_kurt",
+    "q_c2",
+    "q_cN",
+    "q_max_minus_c2",
+    "q_slope_tail",
+    "q_intercept_tail",
+    "ir_mean",
+    "ir_min",
+    "ir_diff",
+    "temp_mean",
+    "temp_max",
+    "chargetime_mean",
 ]
+
+POLICY_FEATURES = [
+    "policy_c1",
+    "policy_soc_switch",
+    "policy_c2",
+    "policy_eff_c",
+]
+
+ALL_FEATURES = [*SENSOR_FEATURES, *POLICY_FEATURES]
+DEFAULT_FEATURE_SET = "sensor_only"  # Matches Severson et al. (no explicit policy inputs); "full_with_policy" also benchmarked
 

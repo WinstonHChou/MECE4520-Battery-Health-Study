@@ -1,0 +1,4 @@
+batch_id,filename,size_bytes,size_gib,size_verified,top_keys,batch_keys,n_raw_cells,n_nan_cycle_life,n_cycle_life_lt_100,n_summary_len_lt_100,cl_min,cl_q25,cl_median,cl_mean,cl_q75,cl_max
+1,2017-05-12_batchdata_updated_struct_errorcorrect.mat,3025320241,2.818,True,#refs#;#subsystem#;batch;batch_date,Vdlin;barcode;channel_id;cycle_life;cycles;policy;policy_readable;summary,46,0,0,0,534.0,703.25,858.5,844.72,914.25,1227.0
+2,2017-06-30_batchdata_updated_struct_errorcorrect.mat,2007331155,1.869,True,#refs#;#subsystem#;batch;batch_date,Vdlin;barcode;channel_id;cycle_life;cycles;policy;policy_readable;summary,48,0,0,0,148.0,461.0,483.0,494.71,503.75,1061.0
+3,2018-04-12_batchdata_updated_struct_errorcorrect.mat,3236690412,3.014,True,#refs#;#subsystem#;batch;batch_date,Vdlin;barcode;channel_id;cycle_life;cycles;policy;policy_readable;summary,46,2,0,0,541.0,828.0,1005.5,1059.66,1155.25,1935.0
